@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>P2P File Transfer (LAN / Offline)</title>
+<style>
+  :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  body { margin: 0; padding: 16px; background:#0f172a; color:#e5e7eb; }
+  h1 { font-size: 1.25rem; margin: 0 0 12px; }
+  .wrap { display:grid; gap:16px; max-width:900px; margin:0 auto; }
+  .card { background:#111827; border:1px solid #1f2937; border-radius:12px; padding:16px; }
+  .role { display:flex; gap:12px; flex-wrap:wrap; }
+  button,input,textarea { font:inherit; }
+  button { padding:10px 14px; border-radius:8px; border:1px solid #374151; background:#1f2937; color:#e5e7eb; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:not-allowed; }
+  textarea { width:100%; min-height:120px; border-radius:8px; border:1px solid #374151; background:#0b1220; color:#e5e7eb; padding:10px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  .muted { color:#9ca3af; font-size:.9rem; }
+  .progress { height:10px; background:#0b1220; border:1px solid #374151; border-radius:999px; overflow:hidden; }
+  .bar { height:100%; width:0%; background:#22c55e; transition:width .15s linear; }
+  .pill { display:inline-block; padding:4px 8px; border:1px solid #374151; border-radius:999px; background:#0b1220; }
+  a.dl { color:#93c5fd; text-decoration:underline; }
+  .grid-2 { display:grid; gap:16px; grid-template-columns: 1fr; }
+  @media (min-width:800px){ .grid-2 { grid-template-columns: 1fr 1fr; } }
+  .small { font-size:.85rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>P2P File Transfer (LAN / Offline)</h1>
+  <div class="card">
+    <p class="muted">Use this page on <b>both</b> devices. Works <b>without Internet</b> on the same Wi‑Fi / Personal Hotspot. Choose a role:</p>
+    <div class="role">
+      <span class="pill">Sender = iPhone</span>
+      <span class="pill">Receiver = Laptop</span>
+    </div>
+    <p class="small muted">Steps: Sender creates Offer → Receiver pastes Offer & creates Answer → Sender pastes Answer → Connected → Send files.</p>
+    <p class="small muted">Tip: If you have no Wi‑Fi, enable iPhone <b>Personal Hotspot</b>, connect the laptop to it, then open this file on both devices.</p>
+  </div>
+
+  <div class="grid-2">
+    <!-- Sender -->
+    <div class="card">
+      <h2>Sender (iPhone)</h2>
+      <div class="row"><input type="file" id="files" multiple /></div>
+      <div class="row">
+        <button id="makeOffer">1) Create Offer</button>
+        <button id="applyAnswer" disabled>3) Apply Answer</button>
+      </div>
+      <p class="muted small">Copy this Offer and send it to the Receiver:</p>
+      <textarea id="offerBox" readonly></textarea>
+      <p class="muted small">Paste the Answer from the Receiver here, then click “Apply Answer”:</p>
+      <textarea id="answerIn"></textarea>
+
+      <div class="muted small" id="sendStatus">Status: idle</div>
+      <div class="progress"><div id="sendBar" class="bar"></div></div>
+    </div>
+
+    <!-- Receiver -->
+    <div class="card">
+      <h2>Receiver (Laptop)</h2>
+      <div class="row">
+        <button id="acceptOffer">2) Paste Offer & Create Answer</button>
+      </div>
+      <p class="muted small">Paste the Offer from the Sender here:</p>
+      <textarea id="offerIn"></textarea>
+      <p class="muted small">Copy this Answer and send it back to the Sender:</p>
+      <textarea id="answerBox" readonly></textarea>
+
+      <div class="muted small" id="recvStatus">Status: waiting</div>
+      <div class="progress"><div id="recvBar" class="bar"></div></div>
+      <div id="downloads"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+// No STUN/TURN => offline/LAN-only. Both devices must be on the same network.
+const iceServers = []; // <— key change for offline
+const CHUNK = 16 * 1024;
+function toB64(obj){ return btoa(unescape(encodeURIComponent(JSON.stringify(obj)))); }
+function fromB64(txt){ return JSON.parse(decodeURIComponent(escape(atob(txt)))); }
+function saveBlob(blob, filename){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.className = 'dl';
+  a.textContent = `Download ${filename} (${Math.round(blob.size/1024)} KB)`;
+  const wrap = document.createElement('p');
+  wrap.appendChild(a);
+  document.getElementById('downloads').appendChild(wrap);
+}
+
+// Sender
+const filesInput = document.getElementById('files');
+const makeOfferBtn = document.getElementById('makeOffer');
+const applyAnswerBtn = document.getElementById('applyAnswer');
+const offerBox = document.getElementById('offerBox');
+const answerIn = document.getElementById('answerIn');
+const sendStatus = document.getElementById('sendStatus');
+const sendBar = document.getElementById('sendBar');
+let senderPC, sendChan;
+
+makeOfferBtn.onclick = async () => {
+  senderPC = new RTCPeerConnection({ iceServers });
+  sendChan = senderPC.createDataChannel('file');
+  sendChan.binaryType = 'arraybuffer';
+  senderPC.onicecandidate = () => {
+    // With no STUN, only host candidates will be gathered; wait for completion.
+    if (senderPC.iceGatheringState === 'complete' || !senderPC.canTrickleIceCandidates) {
+      const sdp = senderPC.localDescription;
+      offerBox.value = toB64({ sdp: sdp.sdp, type: sdp.type });
+    }
+  };
+  sendChan.onopen = async () => {
+    sendStatus.textContent = 'Status: connected. Ready to send.';
+    const files = Array.from(filesInput.files || []);
+    if (!files.length) { sendStatus.textContent += ' (Select files above.)'; return; }
+    for (const f of files) await sendFile(f);
+    sendStatus.textContent = 'Status: all files sent.';
+  };
+  const offer = await senderPC.createOffer();
+  await senderPC.setLocalDescription(offer);
+  makeOfferBtn.disabled = true;
+  applyAnswerBtn.disabled = false;
+};
+
+applyAnswerBtn.onclick = async () => {
+  try {
+    const ans = fromB64(answerIn.value.trim());
+    await senderPC.setRemoteDescription(new RTCSessionDescription(ans));
+    sendStatus.textContent = 'Status: answer applied. Connecting…';
+  } catch (e) { alert('Invalid Answer.'); }
+};
+
+function throttleSend(buf) {
+  return new Promise(resolve => {
+    const trySend = () => {
+      if (sendChan.bufferedAmount < 4*1024*1024) { sendChan.send(buf); resolve(); }
+      else {
+        sendChan.bufferedAmountLowThreshold = 1*1024*1024;
+        sendChan.onbufferedamountlow = () => { sendChan.onbufferedamountlow = null; trySend(); };
+      }
+    }; trySend();
+  });
+}
+async function sendFile(file) {
+  const meta = { name: file.name, size: file.size, type: file.type||'application/octet-stream' };
+  sendChan.send(JSON.stringify({ meta }));
+  let offset=0;
+  sendStatus.textContent = `Sending: ${file.name}`;
+  while (offset < file.size) {
+    const slice = file.slice(offset, offset+CHUNK);
+    const buf = await slice.arrayBuffer();
+    await throttleSend(buf);
+    offset += buf.byteLength;
+    const pct = Math.min(100, Math.round((offset/file.size)*100));
+    sendBar.style.width = pct+'%';
+  }
+  sendChan.send(JSON.stringify({ done:true }));
+  sendBar.style.width = '0%';
+}
+
+// Receiver
+const acceptOfferBtn = document.getElementById('acceptOffer');
+const offerIn = document.getElementById('offerIn');
+const answerBox = document.getElementById('answerBox');
+const recvStatus = document.getElementById('recvStatus');
+const recvBar = document.getElementById('recvBar');
+let recvPC, recvChan, current=null;
+
+acceptOfferBtn.onclick = async () => {
+  try {
+    const off = fromB64(offerIn.value.trim());
+    recvPC = new RTCPeerConnection({ iceServers });
+    recvPC.ondatachannel = (e) => {
+      recvChan = e.channel; recvChan.binaryType='arraybuffer';
+      recvChan.onmessage = onReceive;
+      recvChan.onopen = () => recvStatus.textContent = 'Status: connected. Waiting for files…';
+    };
+    recvPC.onicecandidate = () => {
+      if (recvPC.iceGatheringState==='complete'||!recvPC.canTrickleIceCandidates) {
+        const sdp = recvPC.localDescription;
+        answerBox.value = toB64({ sdp: sdp.sdp, type: sdp.type });
+      }
+    };
+    await recvPC.setRemoteDescription(new RTCSessionDescription(off));
+    const answer = await recvPC.createAnswer();
+    await recvPC.setLocalDescription(answer);
+    acceptOfferBtn.disabled = true;
+  } catch(e){ alert('Invalid Offer.'); }
+};
+
+function onReceive(evt){
+  const data = evt.data;
+  if(typeof data==='string'){
+    try {
+      const obj=JSON.parse(data);
+      if(obj.meta){
+        current={name:obj.meta.name,type:obj.meta.type,size:obj.meta.size,received:0,chunks:[]};
+        recvStatus.textContent=`Receiving: ${current.name}`;
+        recvBar.style.width='0%'; return;
+      }
+      if(obj.done&&current){
+        const blob=new Blob(current.chunks,{type:current.type});
+        saveBlob(blob,current.name);
+        recvStatus.textContent=`Received: ${current.name}`;
+        recvBar.style.width='0%'; current=null; return;
+      }
+    } catch(_) {}
+  } else if(data instanceof ArrayBuffer){
+    if(!current) return;
+    current.chunks.push(new Uint8Array(data));
+    current.received+=data.byteLength;
+    const pct=Math.min(100,Math.round((current.received/current.size)*100));
+    recvBar.style.width=pct+'%';
+  }
+}
+</script>
+</body>
+</html>
